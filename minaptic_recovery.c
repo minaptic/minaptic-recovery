@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
@@ -28,13 +29,68 @@ static const char *TAG = "MINAPTIC_REC";
 #define WIFI_CONNECTED_BIT BIT0
 #define WIFI_FAIL_BIT      BIT1
 
+#define UNLOCK_MS          (10 * 60 * 1000)
+#define POLL_MS            50
+#define BUTTON_POLL_MS     20
+#define UPLOAD_MAX_MS      (5 * 60 * 1000)     /* a slow client must not hold the server forever */
+#define DRAIN_MAX_MS       5000
+
 static minaptic_recovery_cfg_t s_cfg;
 static volatile bool s_ota_in_progress = false;
+static volatile bool s_unlocked = false;        /* a button press allows uploads for UNLOCK_MS */
+static volatile TickType_t s_unlocked_at = 0;
 static EventGroupHandle_t s_wifi_eg = NULL;
 static bool s_sta_connected = false;
 static char s_ip_str[20] = "192.168.4.1";
 static char s_ssid_str[36] = "";
 static int s_sta_retries = 0;
+
+static bool button_unlocked(void)
+{
+    return s_unlocked && (xTaskGetTickCount() - s_unlocked_at) < pdMS_TO_TICKS(UNLOCK_MS);
+}
+
+static bool upload_allowed(void)
+{
+    return s_cfg.ota_without_button || button_unlocked();
+}
+
+/* Browsers send Origin on every POST. Accept only our own page, opened by IP address: comparing
+ * with the Host header instead would let a site that points its name at this device through. */
+static bool cross_site(httpd_req_t *req)
+{
+    char origin[96] = "", own[32];
+    if (httpd_req_get_hdr_value_len(req, "Origin") == 0) return false;
+    snprintf(own, sizeof(own), "http://%s", s_ip_str);
+    if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) == ESP_OK &&
+        strcasecmp(origin, own) == 0) return false;
+    httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not available to other web sites. Open this page by its IP address");
+    return true;
+}
+
+/* Closing with unread data resets the connection, and the browser loses the error we just sent */
+static void drain_body(httpd_req_t *req)
+{
+    char buf[512];
+    TickType_t start = xTaskGetTickCount();
+    size_t left = req->content_len;
+    while (left > 0 && (xTaskGetTickCount() - start) < pdMS_TO_TICKS(DRAIN_MAX_MS)) {
+        int n = httpd_req_recv(req, buf, left < sizeof(buf) ? left : sizeof(buf));
+        if (n <= 0) break;
+        left -= n;
+    }
+}
+
+static void json_escape(char *out, size_t len, const char *in)
+{
+    size_t o = 0;
+    for (; *in && o + 2 < len; in++) {
+        char c = (unsigned char)*in < 0x20 ? '?' : *in;
+        if (c == '"' || c == '\\') out[o++] = '\\';
+        out[o++] = c;
+    }
+    out[o] = '\0';
+}
 
 static void boot_ota0_if_valid(const char *reason)
 {
@@ -51,7 +107,7 @@ static void boot_ota0_if_valid(const char *reason)
 
 static esp_err_t root_get_handler(httpd_req_t *req)
 {
-    char page[1400];
+    static char page[2300];     /* only the one httpd task gets here */
     snprintf(page, sizeof(page),
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -62,6 +118,7 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         ".card{background:#1e1e1e;padding:16px;border-radius:8px;margin:16px 0}</style></head>"
         "<body><h1>%s Recovery Loader</h1>"
         "<p>Wi-Fi: %s (%s)</p>"
+        "<p>%s</p>"
         "<div class='card'><h3>Upload Main Firmware (ota_0)</h3>"
         "<form id='f'><input type='file' id='bin' accept='.bin' required><br><br>"
         "<button type='submit'>Flash &amp; Reboot</button></form>"
@@ -70,11 +127,18 @@ static esp_err_t root_get_handler(httpd_req_t *req)
         "Boot Main App (ota_0)</button></div>"
         "<script>document.getElementById('f').onsubmit=async e=>{"
         "e.preventDefault();const f=document.getElementById('bin').files[0];if(!f)return;"
-        "const m=document.getElementById('msg');m.textContent='Uploading '+f.size+' bytes...';"
+        "const m=document.getElementById('msg');try{"
+        "const s=await(await fetch('/status')).json();"
+        "if(!s.upload_allowed){m.textContent='Press the button on the device first, then upload.';return;}"
+        "m.textContent='Uploading '+f.size+' bytes...';"
         "const r=await fetch('/ota',{method:'POST',body:f});"
-        "m.textContent=await r.text();};</script></body></html>",
+        "m.textContent=await r.text();"
+        "}catch(x){m.textContent='Lost contact with the device. Reload this page and try again.';}"
+        "};</script></body></html>",
         s_cfg.product_name, s_cfg.product_name,
-        s_sta_connected ? "STA" : "SoftAP", s_ip_str);
+        s_sta_connected ? "STA" : "SoftAP", s_ip_str,
+        upload_allowed() ? "Uploads are allowed."
+                         : "To allow an update, press the button on the device, then upload within 10 minutes.");
     httpd_resp_set_type(req, "text/html");
     return httpd_resp_sendstr(req, page);
 }
@@ -86,22 +150,30 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     esp_app_desc_t desc = {0};
     bool has_ota0 = (ota0 && esp_ota_get_partition_description(ota0, &desc) == ESP_OK);
 
-    char json[256];
+    char ssid[72], json[400];
+    json_escape(ssid, sizeof(ssid), s_ssid_str);
     snprintf(json, sizeof(json),
              "{\"product\":\"%s\",\"mode\":\"recovery\",\"wifi_mode\":\"%s\",\"ssid\":\"%s\","
-             "\"ip\":\"%s\",\"ota0_present\":%s,\"ota0_version\":\"%s\"}",
+             "\"ip\":\"%s\",\"ota0_present\":%s,\"ota0_version\":\"%s\",\"upload_allowed\":%s}",
              s_cfg.product_name,
              s_sta_connected ? "sta" : "ap",
-             s_ssid_str,
+             ssid,
              s_ip_str,
              has_ota0 ? "true" : "false",
-             has_ota0 ? desc.version : "");
+             has_ota0 ? desc.version : "",
+             upload_allowed() ? "true" : "false");
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, json);
 }
 
 static esp_err_t ota_post_handler(httpd_req_t *req)
 {
+    if (cross_site(req)) return ESP_FAIL;
+    if (!upload_allowed()) {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Press the button on the device first, then upload");
+        drain_body(req);
+        return ESP_FAIL;
+    }
     const esp_partition_t *ota0 = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
     if (!ota0) {
@@ -111,6 +183,7 @@ static esp_err_t ota_post_handler(httpd_req_t *req)
 
     if (req->content_len <= 0 || req->content_len > (int)ota0->size) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid firmware size");
+        drain_body(req);
         return ESP_FAIL;
     }
 
@@ -132,11 +205,13 @@ static esp_err_t ota_post_handler(httpd_req_t *req)
     s_ota_in_progress = true;
     int remaining = req->content_len;
     int timeouts = 0;
+    TickType_t started = xTaskGetTickCount();
     while (remaining > 0) {
         int to_read = remaining > 4096 ? 4096 : remaining;
         int received = httpd_req_recv(req, buf, to_read);
-        if (received <= 0) {
-            if (received == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) {
+        bool too_slow = (xTaskGetTickCount() - started) >= pdMS_TO_TICKS(UPLOAD_MAX_MS);
+        if (received <= 0 || too_slow) {
+            if (received == HTTPD_SOCK_ERR_TIMEOUT && !too_slow && ++timeouts < 3) {
                 continue;
             }
             s_ota_in_progress = false;
@@ -181,6 +256,7 @@ static esp_err_t ota_post_handler(httpd_req_t *req)
 
 static esp_err_t boot_post_handler(httpd_req_t *req)
 {
+    if (cross_site(req)) return ESP_FAIL;
     const esp_partition_t *ota0 = esp_partition_find_first(
         ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
     esp_app_desc_t desc = {0};
@@ -282,6 +358,7 @@ static void start_wifi(void)
     esp_netif_create_default_wifi_ap();
 
     wifi_init_config_t init_cfg = WIFI_INIT_CONFIG_DEFAULT();
+    init_cfg.nvs_enable = 0;    /* don't let the driver keep its own copy of the password */
     ESP_ERROR_CHECK(esp_wifi_init(&init_cfg));
 
     char ssid[33] = {0};
@@ -292,12 +369,16 @@ static void start_wifi(void)
         ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL));
 
         wifi_config_t sta_cfg = {0};
-        strncpy((char *)sta_cfg.sta.ssid, ssid, sizeof(sta_cfg.sta.ssid) - 1);
-        strncpy((char *)sta_cfg.sta.password, pass, sizeof(sta_cfg.sta.password) - 1);
+        memcpy(sta_cfg.sta.ssid, ssid, strnlen(ssid, sizeof(sta_cfg.sta.ssid)));
+        memcpy(sta_cfg.sta.password, pass, strnlen(pass, sizeof(sta_cfg.sta.password)));
         sta_cfg.sta.threshold.authmode = pass[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
 
         ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta_cfg));
+        if (esp_wifi_set_config(WIFI_IF_STA, &sta_cfg) != ESP_OK) {
+            ESP_LOGW(TAG, "Saved Wi-Fi details are invalid; using SoftAP");
+            start_softap();
+            return;
+        }
         ESP_ERROR_CHECK(esp_wifi_start());
 
         ESP_LOGI(TAG, "Connecting to saved Wi-Fi STA '%s' for LAN OTA...", ssid);
@@ -314,6 +395,35 @@ static void start_wifi(void)
     }
 
     start_softap();
+}
+
+/* Runs from before Wi-Fi starts, so a press while it is still connecting counts */
+static void button_task(void *arg)
+{
+    /* A button already down at boot (stuck, or still held from the app) isn't a request to unlock */
+    bool ignore_press = gpio_get_level(s_cfg.button_gpio) == 0;
+    uint32_t hold_ms = 0;
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
+        if (gpio_get_level(s_cfg.button_gpio) == 0) {
+            hold_ms += BUTTON_POLL_MS;
+            if (hold_ms >= 3000 && !ignore_press) {
+                boot_ota0_if_valid("Button held 3s");
+                ignore_press = true;
+            }
+            continue;
+        }
+        /* Two low readings in a row: one alone could be noise */
+        if (hold_ms >= 2 * BUTTON_POLL_MS && !ignore_press) {
+            s_unlocked_at = xTaskGetTickCount();
+            s_unlocked = true;
+            ESP_LOGW(TAG, "Button pressed: uploads allowed for 10 minutes");
+        } else if (s_unlocked && !button_unlocked()) {
+            s_unlocked = false;     /* or it would unlock again when the tick counter wraps */
+        }
+        hold_ms = 0;
+        ignore_press = false;
+    }
 }
 
 void minaptic_recovery_run(const minaptic_recovery_cfg_t *cfg)
@@ -358,40 +468,36 @@ void minaptic_recovery_run(const minaptic_recovery_cfg_t *cfg)
             .pull_up_en = GPIO_PULLUP_ENABLE,
         };
         gpio_config(&btn_cfg);
+        vTaskDelay(pdMS_TO_TICKS(10));      /* let the pull-up settle */
+        if (xTaskCreate(button_task, "button", 3072, NULL, 5, NULL) != pdPASS) {
+            ESP_LOGE(TAG, "Button task failed to start; uploads stay locked");
+        }
     }
 
     start_wifi();
     start_http_server();
 
-    uint32_t hold_ms = 0;
     uint32_t idle_ms = 0;
+    uint32_t led_ms = 0;
     bool led_on = false;
     while (1) {
-        if (s_cfg.led_gpio >= 0) {
+        led_ms += POLL_MS;
+        if (s_cfg.led_gpio >= 0 && led_ms >= 500) {
+            led_ms = 0;
             led_on = !led_on;
             gpio_set_level(s_cfg.led_gpio, led_on ? 1 : 0);
         }
 
-        if (s_ota_in_progress) {
+        if (s_ota_in_progress || button_unlocked()) {
             idle_ms = 0;
         } else if (idle_timeout_ms > 0) {
-            idle_ms += 500;
+            idle_ms += POLL_MS;
             if (idle_ms >= idle_timeout_ms) {
                 boot_ota0_if_valid("Recovery idle timeout");
                 idle_ms = 0;
             }
         }
 
-        if (s_cfg.button_gpio >= 0 && gpio_get_level(s_cfg.button_gpio) == 0) {
-            hold_ms += 500;
-            if (hold_ms >= 3000) {
-                boot_ota0_if_valid("Button held 3s");
-                hold_ms = 0;
-            }
-        } else {
-            hold_ms = 0;
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(500));
+        vTaskDelay(pdMS_TO_TICKS(POLL_MS));
     }
 }
