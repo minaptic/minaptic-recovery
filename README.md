@@ -15,6 +15,10 @@ Shared ESP-IDF factory recovery and HTTP OTA component for Minaptic ESP32 device
 
 Add `minaptic-recovery` to `EXTRA_COMPONENT_DIRS` in your `recovery/CMakeLists.txt` (or reference it via `idf_component.yml`), require `minaptic-recovery` in `recovery/main/CMakeLists.txt`, and call `minaptic_recovery_run(&cfg)` from `app_main()`.
 
+## Pairing
+
+[`pairing/`](pairing/README.md) is a separate component for the main firmware. It makes changes over Wi-Fi need a key, which a client gets once someone presses the button on the device.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
